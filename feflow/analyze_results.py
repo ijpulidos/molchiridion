@@ -1,9 +1,9 @@
 """
-Analyze NonEquilibriumSwitching results and produce cinnabar plots.
+Analyze NonEquilibriumSwitching or NonEquilibriumCycling results and produce cinnabar plots.
 
 Each run directory must contain:
-  protocol_result.json  — written by run_nonequilibrium_switching.py
-  run_info.json         — written by run_nonequilibrium_switching.py (ligand_a, ligand_b)
+  protocol_result.json  — written by run_nonequilibrium_switching.py or run_nonequilibrium_cycling.py
+  run_info.json         — written by the run script (ligand_a, ligand_b)
 
 An optional experimental CSV provides absolute binding free energies for comparison:
   columns: ligand,DG,uncertainty  (values in kcal/mol)
@@ -16,6 +16,10 @@ Usage
     # With experimental absolute FEs for comparison
     python analyze_switching_results.py results/run_*/ --experimental exp_dg.csv \\
         --method-name "NEQ Switching" --target-name "TYK2" --output-dir plots/
+
+    # Cycling results
+    python analyze_switching_results.py results_cycling/edge_*/ --experimental exp_dg.csv \\
+        --method-name "NEQ Cycling" --target-name "TYK2" --output-dir plots_cycling/
 """
 
 import argparse
@@ -39,19 +43,19 @@ def _load_single_result(run_dir):
     with open(info_path) as fh:
         info = json.load(fh)
 
-    from feflow.protocols.nonequilibrium_switching import NonEquilibriumSwitchingProtocolResult
+    from gufe.protocols import ProtocolResult
 
     complex_path = run_dir / "complex" / "protocol_result.json"
     solvent_path = run_dir / "solvent" / "protocol_result.json"
     legacy_path = run_dir / "protocol_result.json"
 
     if complex_path.exists() and solvent_path.exists():
-        result_complex = NonEquilibriumSwitchingProtocolResult.from_json(complex_path)
-        result_solvent = NonEquilibriumSwitchingProtocolResult.from_json(solvent_path)
+        result_complex = ProtocolResult.from_json(complex_path)
+        result_solvent = ProtocolResult.from_json(solvent_path)
         return info, (result_complex, result_solvent)
 
     if legacy_path.exists():
-        return info, NonEquilibriumSwitchingProtocolResult.from_json(legacy_path)
+        return info, ProtocolResult.from_json(legacy_path)
 
     raise FileNotFoundError(
         f"No protocol_result.json found in {run_dir} (checked complex/, solvent/, and root)"

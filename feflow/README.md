@@ -1,29 +1,44 @@
-# Nonequilibrium Switching Free Energy Calculations
+# Nonequilibrium Free Energy Calculations
 
-This directory contains scripts for running and analyzing nonequilibrium (NEQ) switching free energy calculations using [feflow](https://github.com/OpenFreeEnergy/feflow)'s `NonEquilibriumSwitchingProtocol`.
+This directory contains scripts for running and analyzing nonequilibrium (NEQ) free energy calculations using [feflow](https://github.com/OpenFreeEnergy/feflow). Two protocols are supported:
 
-The workflow has three stages:
+| Protocol | Script | feflow class |
+|---|---|---|
+| NEQ Switching | `run_nonequilibrium_switching.py` | `NonEquilibriumSwitchingProtocol` |
+| NEQ Cycling | `run_nonequilibrium_cycling.py` | `NonEquilibriumCyclingProtocol` |
 
+**Switching** fires N independent one-way switches from pre-equilibrated endpoint snapshots.
+**Cycling** runs N replicate full cycles — equilibrium at λ=0, switch to λ=1, equilibrium at λ=1, switch back — driven by a single `PeriodicNonequilibriumIntegrator` per replicate.
+
+Both produce `protocol_result.json` files compatible with `analyze_switching_results.py`.
+
+**Switching workflow:**
 ```
 run_nonequilibrium_switching.py  →  make_switching_trajectory.py  →  analyze_switching_results.py
         (simulate)                        (visualize)                        (analyze)
+```
+
+**Cycling workflow:**
+```
+run_nonequilibrium_cycling.py  →  analyze_switching_results.py
+        (simulate)                        (analyze)
 ```
 
 ## Dependencies
 
 - `feflow`, `openfe`, `gufe`, `kartograf`
 - `openff-toolkit`, `openff-units`
-- `openmm`, `MDAnalysis` (for trajectory writing)
+- `openmm`, `MDAnalysis` (for trajectory writing in the switching visualizer)
 - `cinnabar >= 0.5` (for analysis plots)
 - `rdkit`
 
 ---
 
-## 1. Running simulations — `run_nonequilibrium_switching.py`
+## 1. Running simulations — NEQ Switching
 
 ### Modes
 
-The script supports three input modes. In all cases, all simulation settings default to the protocol's built-in defaults unless explicitly overridden.
+The script supports three input modes. All simulation settings default to the protocol's built-in defaults unless explicitly overridden.
 
 #### Quick test (no input files needed)
 
@@ -42,7 +57,7 @@ python run_nonequilibrium_switching.py \
     --output-dir results/ligA_ligB/
 ```
 
-Add `--protein receptor.pdb` to include a protein; this also enables solvation automatically and triggers a **two-phase run** (see [Output files](#output-files) below). Use `--solvate` without a protein for explicit solvent in the absence of a receptor (single-phase).
+Add `--protein receptor.pdb` to include a protein; this also enables solvation automatically and triggers a **two-phase run** (see [Output files](#output-files-switching) below). Use `--solvate` without a protein for explicit solvent in the absence of a receptor (single-phase).
 
 #### Multi-ligand network (recommended for production)
 
@@ -68,12 +83,6 @@ python run_nonequilibrium_switching.py \
     --transformation-index 0 \
     --platform CUDA \
     --output-dir results/edge_0/
-
-python run_nonequilibrium_switching.py \
-    --network-json network.json \
-    --transformation-index 1 \
-    --platform CUDA \
-    --output-dir results/edge_1/
 ```
 
 Settings are inherited from the network JSON. Any flag given on the command line overrides the embedded value.
@@ -91,13 +100,9 @@ Settings are inherited from the network JSON. Any flag given on the command line
 
 When loading from `--network-json`, all of the above are inherited from the embedded protocol settings unless you explicitly pass the flag to override them.
 
-### Output files
-
-The output layout depends on whether a protein is present.
+### Output files (switching) {#output-files-switching}
 
 **Two-phase run** (protein + solvent — computes binding ΔΔG):
-
-Both the complex leg (protein + ligand + solvent) and the solvent leg (ligand + solvent) are run automatically and stored in separate subdirectories. The script prints ΔG for each leg and the combined binding ΔΔG = ΔG_complex − ΔG_solvent.
 
 ```
 neq_switching_run/
@@ -122,9 +127,9 @@ neq_switching_run/
 
 ```
 neq_switching_run/
-├── run_info.json          # ligand names and phases
-├── protocol_result.json   # serialized ProtocolResult with all work values
-├── shared/                # intermediate files kept from the protocol DAG
+├── run_info.json
+├── protocol_result.json
+├── shared/
 │   └── ...SetupUnit.../
 │       ├── hybrid_topology_factory.pickle
 │       ├── forward_initial_<uuid>.npy
@@ -137,6 +142,8 @@ neq_switching_run/
 ---
 
 ## 2. Visualizing trajectories — `make_switching_trajectory.py`
+
+> **Switching only.** This script reads the `forward_initial_*.npy` / `forward_final_*.npy` arrays written by the switching protocol. It is not compatible with cycling output.
 
 Reconstructs the full alchemical hybrid trajectory from the saved position snapshots and writes PyMOL-ready PDB + DCD files.
 
@@ -175,9 +182,119 @@ The script prints these exact commands for each replicate when it finishes.
 
 ---
 
-## 3. Analyzing results — `analyze_switching_results.py`
+## 3. Running simulations — NEQ Cycling
 
-Reads multiple run output directories, builds a [cinnabar](https://github.com/OpenFreeEnergy/cinnabar) `FEMap`, and produces free energy plots.
+### Modes
+
+The input modes mirror the switching script exactly. All simulation settings default to the protocol's built-in defaults unless explicitly overridden.
+
+#### Quick test (no input files needed)
+
+```bash
+python run_nonequilibrium_cycling.py
+```
+
+#### Single ligand pair
+
+```bash
+python run_nonequilibrium_cycling.py \
+    --ligand-a ligA.sdf \
+    --ligand-b ligB.sdf \
+    --output-dir results/ligA_ligB/
+```
+
+As with switching, add `--protein receptor.pdb` for a two-phase RBFE run, or `--solvate` for explicit solvent without a receptor.
+
+#### Multi-ligand network
+
+**Step 1 — plan the network:**
+
+```bash
+python run_nonequilibrium_cycling.py \
+    --molecules ligands.sdf \
+    --protein receptor.pdb \
+    --network-json network_cycling.json \
+    --plan-only \
+    --num-cycles 50 \
+    --neq-steps 12500
+```
+
+**Step 2 — run one transformation:**
+
+```bash
+python run_nonequilibrium_cycling.py \
+    --network-json network_cycling.json \
+    --transformation-index 0 \
+    --platform CUDA \
+    --output-dir results/edge_0/
+```
+
+### Simulation settings
+
+| Flag | Default | Description |
+|---|---|---|
+| `--num-cycles N` | 100 | Number of independent cycle replicates |
+| `--neq-steps N` | 12500 | Steps per nonequilibrium half-cycle (50 ps at 4 fs timestep) |
+| `--eq-steps N` | 12500 | Equilibration steps at each lambda endpoint per cycle |
+| `--temperature T` | 300 | Temperature in Kelvin |
+| `--platform P` | CPU | OpenMM platform: `CPU`, `CUDA`, `OpenCL`, `HIP` |
+| `--traj-save-frequency N` | 2000 | Trajectory save frequency (in coarse steps); must be a multiple of `--work-save-frequency` |
+| `--work-save-frequency N` | 500 | Work save frequency (in coarse steps); must divide `--traj-save-frequency` evenly |
+| `--charge-method M` | am1bcc | Partial charge method during planning: `am1bcc` or `nagl` |
+
+When loading from `--network-json`, all of the above are inherited from the embedded protocol settings unless you explicitly pass the flag to override them.
+
+### Output files (cycling)
+
+**Two-phase run** (protein + solvent — computes binding ΔΔG):
+
+```
+neq_cycling_run/
+├── run_info.json               # ligand names and phases
+├── complex/
+│   ├── protocol_result.json    # complex-leg ProtocolResult with all work values
+│   ├── shared/
+│   │   ├── ...SetupUnit.../
+│   │   │   ├── hybrid_topology_factory.pickle
+│   │   │   ├── system.xml.bz2
+│   │   │   ├── state.xml.bz2
+│   │   │   ├── integrator.xml.bz2
+│   │   │   └── minimized_hybrid_topology.pdb
+│   │   └── ...CycleUnit_N.../  (one per replicate)
+│   │       ├── forward_cycle_N.npy          # cumulative forward work
+│   │       ├── reverse_cycle_N.npy          # cumulative reverse work
+│   │       ├── forward_eq_old_cycle_N.npy   # trajectory snapshots
+│   │       ├── forward_eq_new_cycle_N.npy
+│   │       ├── forward_neq_old_cycle_N.npy
+│   │       ├── forward_neq_new_cycle_N.npy
+│   │       ├── reverse_eq_old_cycle_N.npy
+│   │       ├── reverse_eq_new_cycle_N.npy
+│   │       ├── reverse_neq_old_cycle_N.npy
+│   │       └── reverse_neq_new_cycle_N.npy
+│   └── scratch/
+└── solvent/
+    ├── protocol_result.json
+    ├── shared/
+    └── scratch/
+```
+
+**Single-phase run:**
+
+```
+neq_cycling_run/
+├── run_info.json
+├── protocol_result.json
+├── shared/
+│   ├── ...SetupUnit.../
+│   └── ...CycleUnit_N.../
+└── scratch/
+```
+
+---
+
+## 4. Analyzing results — `analyze_switching_results.py`
+
+Works with output from **both** switching and cycling runs. gufe's type-aware JSON deserialization reconstructs the correct `ProtocolResult` subclass automatically, so the same script handles both without any flags.
 
 ```bash
 python analyze_switching_results.py results/edge_0/ results/edge_1/ results/edge_2/ \
@@ -186,10 +303,10 @@ python analyze_switching_results.py results/edge_0/ results/edge_1/ results/edge
     --output-dir plots/
 ```
 
-Each directory must contain `run_info.json` (written by `run_nonequilibrium_switching.py`). The script automatically detects the run type from the directory layout:
+Each directory must contain `run_info.json`. The script automatically detects the run type from the directory layout:
 
-- **Two-phase run** (`complex/protocol_result.json` + `solvent/protocol_result.json` present): computes the binding free energy difference ΔΔG_binding = ΔG_complex − ΔG_solvent, with uncertainty propagated in quadrature (σ = √(σ_complex² + σ_solvent²)).
-- **Single-phase run** (`protocol_result.json` at the directory root): uses the result directly (e.g., relative hydration free energies).
+- **Two-phase run** (`complex/protocol_result.json` + `solvent/protocol_result.json` present): computes ΔΔG_binding = ΔG_complex − ΔG_solvent, with uncertainty propagated in quadrature.
+- **Single-phase run** (`protocol_result.json` at the directory root): uses the result directly.
 
 ### Options
 
@@ -211,7 +328,7 @@ Each directory must contain `run_info.json` (written by `run_nonequilibrium_swit
 
 ### Experimental data format
 
-A CSV with one row per ligand and three columns (no units, values in kcal/mol):
+A CSV with one row per ligand and three columns (values in kcal/mol):
 
 ```csv
 ligand,DG,uncertainty
@@ -220,18 +337,14 @@ ligand_B,-9.7,0.4
 ligand_C,-11.1,0.2
 ```
 
-```bash
-python analyze_switching_results.py results/edge_*/ \
-    --experimental exp_binding_affinities.csv \
-    --output-dir plots/
-```
-
 ---
 
-## Full example workflow
+## Full example workflows
+
+### NEQ Switching
 
 ```bash
-# 1. Plan the alchemical network (sets all simulation parameters)
+# 1. Plan the alchemical network
 python run_nonequilibrium_switching.py \
     --molecules ligands.sdf \
     --protein receptor.pdb \
@@ -250,7 +363,7 @@ for i in 0 1 2 3; do
         --output-dir results/edge_$i/
 done
 
-# 3. (Optional) Build trajectories for a run
+# 3. (Optional) Build trajectories for inspection
 python make_switching_trajectory.py results/edge_0/ --out-dir viz/edge_0/
 
 # 4. Analyze all results
@@ -259,4 +372,34 @@ python analyze_switching_results.py results/edge_*/ \
     --method-name "NEQ Switching" \
     --target-name "TYK2" \
     --output-dir plots/
+```
+
+### NEQ Cycling
+
+```bash
+# 1. Plan the alchemical network
+python run_nonequilibrium_cycling.py \
+    --molecules ligands.sdf \
+    --protein receptor.pdb \
+    --network-json network_cycling.json \
+    --plan-only \
+    --num-cycles 50 \
+    --neq-steps 12500 \
+    --platform CUDA
+
+# 2. Run each edge (parallelise across GPUs / job array)
+for i in 0 1 2 3; do
+    python run_nonequilibrium_cycling.py \
+        --network-json network_cycling.json \
+        --transformation-index $i \
+        --platform CUDA \
+        --output-dir results_cycling/edge_$i/
+done
+
+# 3. Analyze all results
+python analyze_switching_results.py results_cycling/edge_*/ \
+    --experimental exp_dg.csv \
+    --method-name "NEQ Cycling" \
+    --target-name "TYK2" \
+    --output-dir plots_cycling/
 ```
