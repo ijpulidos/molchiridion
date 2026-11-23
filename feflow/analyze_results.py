@@ -1,5 +1,6 @@
 """
-Analyze NonEquilibriumSwitching or NonEquilibriumCycling results and produce cinnabar plots.
+Analyze NonEquilibriumSwitching or NonEquilibriumCycling results and produce cinnabar plots
+and CSV data files.
 
 Each run directory must contain:
   protocol_result.json  — written by run_nonequilibrium_switching.py or run_nonequilibrium_cycling.py
@@ -8,17 +9,29 @@ Each run directory must contain:
 An optional experimental CSV provides absolute binding free energies for comparison:
   columns: ligand,DG,uncertainty  (values in kcal/mol)
 
+Output files
+------------
+Always written:
+  network.png   — perturbation network topology
+  ddg.csv       — per-edge DDG values (computed and, if provided, experimental)
+  dg.csv        — per-ligand absolute DG values (MLE computed and, if provided, experimental)
+
+With --experimental:
+  all_ddg.png   — all-pairwise computed vs experimental DDG scatter
+  ddg.png       — direct-edge computed vs experimental DDG scatter
+  dg.png        — MLE absolute FE vs experimental scatter
+
 Usage
 -----
     # Relative FE network from computed results only
-    python analyze_switching_results.py results/run_0/ results/run_1/ ...
+    python analyze_results.py results/run_0/ results/run_1/ ...
 
     # With experimental absolute FEs for comparison
-    python analyze_switching_results.py results/run_*/ --experimental exp_dg.csv \\
+    python analyze_results.py results/run_*/ --experimental exp_dg.csv \\
         --method-name "NEQ Switching" --target-name "TYK2" --output-dir plots/
 
     # Cycling results
-    python analyze_switching_results.py results_cycling/edge_*/ --experimental exp_dg.csv \\
+    python analyze_results.py results_cycling/edge_*/ --experimental exp_dg.csv \\
         --method-name "NEQ Cycling" --target-name "TYK2" --output-dir plots_cycling/
 """
 
@@ -146,6 +159,22 @@ def _load_experimental(exp_csv):
     return measurements
 
 
+def _write_csvs(femap, output_dir):
+    """Write DDG and DG data from the FEMap to CSV files.
+
+    ddg.csv contains per-edge relative FEs (all sources: computed and experimental).
+    dg.csv contains per-ligand absolute FEs (MLE computed and experimental).
+    Both are suitable for direct protocol comparison across runs.
+    """
+    ddg_path = output_dir / "ddg.csv"
+    femap.get_relative_dataframe().to_csv(ddg_path, index=False)
+    print(f"Saved: {ddg_path}")
+
+    dg_path = output_dir / "dg.csv"
+    femap.get_absolute_dataframe().to_csv(dg_path, index=False)
+    print(f"Saved: {dg_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -183,6 +212,8 @@ def main():
             femap.add_measurement(m)
 
     femap.generate_absolute_values()
+
+    _write_csvs(femap, output_dir)
 
     # Always: draw the perturbation network topology
     network_path = str(output_dir / "network.png")

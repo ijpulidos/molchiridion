@@ -10,17 +10,17 @@ This directory contains scripts for running and analyzing nonequilibrium (NEQ) f
 **Switching** fires N independent one-way switches from pre-equilibrated endpoint snapshots.
 **Cycling** runs N replicate full cycles — equilibrium at λ=0, switch to λ=1, equilibrium at λ=1, switch back — driven by a single `PeriodicNonequilibriumIntegrator` per replicate.
 
-Both produce `protocol_result.json` files compatible with `analyze_switching_results.py`.
+Both produce `protocol_result.json` files compatible with `analyze_results.py`.
 
 **Switching workflow:**
 ```
-run_nonequilibrium_switching.py  →  make_switching_trajectory.py  →  analyze_switching_results.py
+run_nonequilibrium_switching.py  →  make_switching_trajectory.py  →  analyze_results.py
         (simulate)                        (visualize)                        (analyze)
 ```
 
 **Cycling workflow:**
 ```
-run_nonequilibrium_cycling.py  →  analyze_switching_results.py
+run_nonequilibrium_cycling.py  →  analyze_results.py
         (simulate)                        (analyze)
 ```
 
@@ -106,7 +106,7 @@ When loading from `--network-json`, all of the above are inherited from the embe
 
 ```
 neq_switching_run/
-├── run_info.json               # ligand names and phases (used by analyze_switching_results.py)
+├── run_info.json               # ligand names and phases (used by analyze_results.py)
 ├── complex/
 │   ├── protocol_result.json    # complex-leg ProtocolResult with all work values
 │   ├── shared/
@@ -292,12 +292,12 @@ neq_cycling_run/
 
 ---
 
-## 4. Analyzing results — `analyze_switching_results.py`
+## 4. Analyzing results — `analyze_results.py`
 
 Works with output from **both** switching and cycling runs. gufe's type-aware JSON deserialization reconstructs the correct `ProtocolResult` subclass automatically, so the same script handles both without any flags.
 
 ```bash
-python analyze_switching_results.py results/edge_0/ results/edge_1/ results/edge_2/ \
+python analyze_results.py results/edge_0/ results/edge_1/ results/edge_2/ \
     --method-name "NEQ Switching" \
     --target-name "TYK2" \
     --output-dir plots/
@@ -367,7 +367,7 @@ done
 python make_switching_trajectory.py results/edge_0/ --out-dir viz/edge_0/
 
 # 4. Analyze all results
-python analyze_switching_results.py results/edge_*/ \
+python analyze_results.py results/edge_*/ \
     --experimental exp_dg.csv \
     --method-name "NEQ Switching" \
     --target-name "TYK2" \
@@ -397,7 +397,7 @@ for i in 0 1 2 3; do
 done
 
 # 3. Analyze all results
-python analyze_switching_results.py results_cycling/edge_*/ \
+python analyze_results.py results_cycling/edge_*/ \
     --experimental exp_dg.csv \
     --method-name "NEQ Cycling" \
     --target-name "TYK2" \
