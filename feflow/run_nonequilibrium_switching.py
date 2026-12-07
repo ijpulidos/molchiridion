@@ -21,12 +21,17 @@ Usage
         --network-json network.json --plan-only
     python run_nonequilibrium_switching.py \
         --network-json network.json --transformation-index 1 --platform CUDA
+    python run_nonequilibrium_switching.py \
+        --ligand-network ligand_network.graphml --protein protein.pdb \
+        --transformation-index 3 --platform CUDA
 """
 
 import argparse
+import contextlib
 from functools import partial
 import json
 from pathlib import Path
+import sys
 
 from rdkit import Chem
 from gufe import tokenization
@@ -44,11 +49,14 @@ from openff.toolkit.utils.toolkit_registry import toolkit_registry_manager, Tool
 from openff.units import unit
 from feflow.settings.nonequilibrium_switching import NonEquilibriumSwitchingSettings
 
+from neq_shared_settings import apply_shared_settings, load_shared_settings, shared_settings_summary
 
-def _apply_cli_overrides(base_settings, *, platform, temperature, eq_steps, neq_steps, num_switches):
+
+def _apply_cli_overrides(base_settings, *, platform, temperature, eq_steps, neq_steps, num_switches, shared=None):
     """
-    Return a new NonEquilibriumSwitchingSettings built from *base_settings* with
-    only the explicitly provided CLI overrides applied.
+    Return a new NonEquilibriumSwitchingSettings built from *base_settings*, with the
+    shared settings (see neq_shared_settings.py) applied first and then only the
+    explicitly provided CLI overrides.
 
     Reconstructing the object (rather than mutating it in place) ensures that:
     - sub-model mutations can't be silently dropped by a frozen sub-model
@@ -56,41 +64,46 @@ def _apply_cli_overrides(base_settings, *, platform, temperature, eq_steps, neq_
       validator from the *final* neq_steps, not the stale value baked in at
       construction time of the base settings
     """
+    shared_changes = apply_shared_settings(base_settings, shared or {})
+
+    def base(name):
+        return shared_changes.get(name, getattr(base_settings, name))
+
     int_updates = {}
     if eq_steps is not None:
         int_updates["equilibrium_steps"] = eq_steps
     if neq_steps is not None:
         int_updates["nonequilibrium_steps"] = neq_steps
     integrator_settings = (
-        base_settings.integrator_settings.model_copy(update=int_updates)
-        if int_updates else base_settings.integrator_settings
+        base("integrator_settings").model_copy(update=int_updates)
+        if int_updates else base("integrator_settings")
     )
 
     thermo_settings = (
-        base_settings.thermo_settings.model_copy(update={"temperature": temperature * unit.kelvin})
-        if temperature is not None else base_settings.thermo_settings
+        base("thermo_settings").model_copy(update={"temperature": temperature * unit.kelvin})
+        if temperature is not None else base("thermo_settings")
     )
 
     engine_settings = (
-        base_settings.engine_settings.model_copy(update={"compute_platform": platform})
-        if platform is not None else base_settings.engine_settings
+        base("engine_settings").model_copy(update={"compute_platform": platform})
+        if platform is not None else base("engine_settings")
     )
 
     return NonEquilibriumSwitchingSettings(
-        forcefield_settings=base_settings.forcefield_settings,
+        forcefield_settings=base("forcefield_settings"),
         thermo_settings=thermo_settings,
-        solvation_settings=base_settings.solvation_settings,
-        partial_charge_settings=base_settings.partial_charge_settings,
-        alchemical_settings=base_settings.alchemical_settings,
+        solvation_settings=base("solvation_settings"),
+        partial_charge_settings=base("partial_charge_settings"),
+        alchemical_settings=base("alchemical_settings"),
         integrator_settings=integrator_settings,
         engine_settings=engine_settings,
-        lambda_functions=base_settings.lambda_functions,
+        lambda_functions=base("lambda_functions"),
         lambda0_snapshots=base_settings.lambda0_snapshots,
         lambda1_snapshots=base_settings.lambda1_snapshots,
-        forcefield_cache=base_settings.forcefield_cache,
+        forcefield_cache=base("forcefield_cache"),
         num_switches=num_switches if num_switches is not None else base_settings.num_switches,
-        setup_minimize=base_settings.setup_minimize,
-        store_minimized_pdb=base_settings.store_minimized_pdb,
+        setup_minimize=base("setup_minimize"),
+        store_minimized_pdb=base("store_minimized_pdb"),
         # work_save_frequency and traj_save_frequency intentionally omitted so the
         # model validator re-derives them from the (possibly updated) neq_steps
     )
@@ -213,9 +226,29 @@ def plan_alchemical_network(molecules_path, protein_path, protocol, charge_metho
     smcs = [gen_charges(smc, method=charge_method) for smc in smcs]
 
     ligand_network = gen_ligand_network(smcs)
-    edges = list(ligand_network.edges)
-    print(f"Ligand network has {len(edges)} edge(s).")
+    print(f"Ligand network has {len(ligand_network.edges)} edge(s).")
+    return build_alchemical_network(ligand_network, protein_path, protocol)
 
+
+def load_ligand_network(path):
+    """
+    Load a protocol-independent LigandNetwork (ligands + atom mappings) from either
+    GraphML or gufe's JSON serialization (``LigandNetwork.to_json``).
+    """
+    with open(path) as f:
+        text = f.read()
+    if text.lstrip().startswith("<"):
+        return openfe.LigandNetwork.from_graphml(text)
+    network = tokenization.GufeTokenizable.from_json(content=text)
+    if not isinstance(network, openfe.LigandNetwork):
+        hint = "; use --network-json for AlchemicalNetwork files" if isinstance(network, openfe.AlchemicalNetwork) else ""
+        raise ValueError(f"{path} contains a {type(network).__name__}, not a LigandNetwork{hint}")
+    return network
+
+
+def build_alchemical_network(ligand_network, protein_path, protocol):
+    """Build an AlchemicalNetwork with one solvated (optionally protein-containing) transformation per mapping."""
+    edges = list(ligand_network.edges)
     solvent = gufe.SolventComponent(positive_ion="Na", negative_ion="Cl")
     protein = gufe.ProteinComponent.from_pdb_file(protein_path) if protein_path else None
 
@@ -247,9 +280,52 @@ def save_alchemical_network(network, path):
 
 
 def load_alchemical_network(path):
+    """
+    Load an AlchemicalNetwork from JSON, in either the to_dict format written by
+    --network-json or gufe's ``to_json`` (keyed-chain) format.
+    """
     with open(path) as f:
-        data = json.load(f, cls=tokenization.JSON_HANDLER.decoder)
-    return openfe.AlchemicalNetwork.from_dict(data)
+        text = f.read()
+    raw = json.loads(text)
+    if isinstance(raw, list):  # gufe to_json() keyed-chain format
+        network = tokenization.GufeTokenizable.from_json(content=text)
+        found = type(network).__name__
+    else:
+        found = raw.get("__qualname__", "unknown object") if isinstance(raw, dict) else "unknown object"
+        network = (
+            openfe.AlchemicalNetwork.from_dict(json.loads(text, cls=tokenization.JSON_HANDLER.decoder))
+            if found == "AlchemicalNetwork" else None
+        )
+    if not isinstance(network, openfe.AlchemicalNetwork):
+        hint = "; use --ligand-network for LigandNetwork files" if found == "LigandNetwork" else ""
+        raise ValueError(f"{path} contains a {found}, not an AlchemicalNetwork{hint}")
+    return network
+
+
+def ordered_edges(network):
+    """
+    Return the network's transformations in a reproducible order, one per atom mapping.
+
+    ``AlchemicalNetwork.edges`` is a frozenset whose iteration order depends on
+    Python's per-process string hash seed, so indexing it directly selects a
+    different transformation in every process. Sorting by ``mapping.key`` (a
+    content hash of the two ligands and their atom map) gives the same order in
+    every process and for every protocol, provided the mappings are the same.
+
+    Transformations sharing a mapping (e.g. separate ``complex_*`` / ``solvent_*``
+    legs) are collapsed to one, preferring the one that contains a protein, since
+    a protein-containing transformation runs both legs.
+    """
+    by_mapping = {}
+    for transformation in network.edges:
+        by_mapping.setdefault(str(transformation.mapping.key), []).append(transformation)
+    return [
+        min(
+            by_mapping[mapping_key],
+            key=lambda t: ("protein" not in t.stateA.components, str(t.key)),
+        )
+        for mapping_key in sorted(by_mapping)
+    ]
 
 
 def build_custom_systems(ligand_a_path, ligand_b_path, protein_path, solvate):
@@ -274,18 +350,47 @@ def build_custom_systems(ligand_a_path, ligand_b_path, protein_path, solvate):
     return state_a, state_b, ligand_a, ligand_b
 
 
+def _load_or_plan_network(args, protocol):
+    """
+    Build the network from --ligand-network, or load it from --network-json if it
+    exists, otherwise plan it from --molecules.
+    """
+    if args.ligand_network:
+        print(f"Loading ligand network from {args.ligand_network} ...")
+        if not args.protein:
+            print("  No --protein given: transformations will be solvent-only (single phase).")
+        return build_alchemical_network(load_ligand_network(args.ligand_network), args.protein, protocol)
+
+    network_json = Path(args.network_json) if args.network_json else None
+
+    if args.molecules and (args.plan_only or not (network_json and network_json.exists())):
+        alchemical_network = plan_alchemical_network(
+            args.molecules, args.protein, protocol, charge_method=args.charge_method
+        )
+        if network_json:
+            save_alchemical_network(alchemical_network, network_json)
+            print(f"Alchemical network saved to {network_json}")
+        return alchemical_network
+
+    print(f"Loading alchemical network from {network_json} ...")
+    return load_alchemical_network(network_json)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--molecules", type=str, default=None, help="SDF file with multiple ligands; triggers network planning mode")
     parser.add_argument("--network-json", type=str, default=None, help="Path to save/load the alchemical network JSON; if the file exists it is loaded instead of replanning")
+    parser.add_argument("--ligand-network", type=str, default=None, help="Ligand network file, GraphML or gufe JSON (LigandNetwork.to_json): ligands + atom mappings, no protocol. to build transformations from with this script's protocol; use the same file for cycling and switching to run identical edges. Combine with --protein for two-phase RBFE")
     parser.add_argument("--plan-only", action="store_true", help="Plan the alchemical network and save it (requires --molecules), then exit without running")
     parser.add_argument("--ligand-a", type=str, default=None, help="SDF file for ligand A (single-pair mode)")
     parser.add_argument("--ligand-b", type=str, default=None, help="SDF file for ligand B (single-pair mode)")
     parser.add_argument("--protein", type=str, default=None, help="PDB file for a shared protein component")
     parser.add_argument("--solvate", action="store_true", help="Add a NaCl solvent component (forced on if --protein is given)")
-    parser.add_argument("--transformation-index", type=int, default=0, help="Index of the transformation to run from the network (network mode only)")
+    parser.add_argument("--transformation-index", type=int, default=0, help="Index of the transformation to run from the network (network mode only). Edges are ordered reproducibly by atom-mapping key, so indexes 0..N-1 cover every edge exactly once")
+    parser.add_argument("--count-edges", action="store_true", help="Print the number of runnable edges N in the network to stdout (for sizing job arrays) and exit")
     parser.add_argument("--charge-method", type=str, default="am1bcc", choices=["am1bcc", "nagl"], help="Partial charge method used when planning the network (default: am1bcc)")
 
+    parser.add_argument("--shared-settings", type=str, default=None, help="JSON file of settings shared with the NEQ cycling script (force field, temperature, solvation, ...; see neq_shared_settings.py). Pass the same file to both scripts for a like-for-like comparison. Applied on top of the protocol defaults or the network JSON's embedded settings; explicit CLI flags still take precedence")
     parser.add_argument("--num-switches", type=int, default=None, help="Number of forward/reverse NEQ switch replicates (default: inherited from network JSON if loading, otherwise the protocol default)")
     parser.add_argument("--eq-steps", type=int, default=None, help="Internal equilibration steps per endpoint (default: inherited from network JSON if loading, otherwise the protocol default)")
     parser.add_argument("--neq-steps", type=int, default=None, help="Nonequilibrium switching steps per replicate (default: inherited from network JSON if loading, otherwise the protocol default)")
@@ -296,48 +401,60 @@ def main():
     args = parser.parse_args()
 
     # --- Validate arg combinations ---------------------------------------
-    if (args.molecules or args.network_json) and (args.ligand_a or args.ligand_b):
-        parser.error("--molecules / --network-json cannot be combined with --ligand-a / --ligand-b")
+    network_mode = bool(args.molecules or args.network_json or args.ligand_network)
+    if network_mode and (args.ligand_a or args.ligand_b):
+        parser.error("--molecules / --network-json / --ligand-network cannot be combined with --ligand-a / --ligand-b")
+    if args.ligand_network and (args.molecules or args.network_json):
+        parser.error("--ligand-network cannot be combined with --molecules / --network-json")
     if args.plan_only and not args.molecules:
         parser.error("--plan-only requires --molecules")
+    if args.count_edges and not network_mode:
+        parser.error("--count-edges requires --molecules, --network-json or --ligand-network")
 
     # --- Build protocol from CLI args ------------------------------------
     from feflow.protocols import NonEquilibriumSwitchingProtocol
 
-    settings = _apply_cli_overrides(
-        NonEquilibriumSwitchingProtocol.default_settings(),
-        platform=args.platform,
-        temperature=args.temperature,
-        eq_steps=args.eq_steps,
-        neq_steps=args.neq_steps,
-        num_switches=args.num_switches,
-    )
+    # Validation errors in the shared-settings file (unknown fields, wrong units)
+    # surface here; pydantic's ValidationError is a ValueError.
+    try:
+        shared = load_shared_settings(args.shared_settings)
+        settings = _apply_cli_overrides(
+            NonEquilibriumSwitchingProtocol.default_settings(),
+            shared=shared,
+            platform=args.platform,
+            temperature=args.temperature,
+            eq_steps=args.eq_steps,
+            neq_steps=args.neq_steps,
+            num_switches=args.num_switches,
+        )
+    except (OSError, ValueError) as e:
+        parser.error(f"invalid settings: {e}")
     protocol = NonEquilibriumSwitchingProtocol(settings=settings)
 
     # --- Build / load chemical systems + mapping -------------------------
-    if args.molecules or args.network_json:
-        network_json = Path(args.network_json) if args.network_json else None
+    edge_index = None
+    if network_mode:
+        # With --count-edges, stdout must carry only the count, so progress messages go to stderr.
+        try:
+            with contextlib.redirect_stdout(sys.stderr) if args.count_edges else contextlib.nullcontext():
+                alchemical_network = _load_or_plan_network(args, protocol)
+        except ValueError as e:
+            parser.error(str(e))
+        edges = ordered_edges(alchemical_network)
 
-        if args.molecules:
-            if not args.plan_only and network_json and network_json.exists():
-                print(f"Loading alchemical network from {network_json} ...")
-                alchemical_network = load_alchemical_network(network_json)
-            else:
-                alchemical_network = plan_alchemical_network(args.molecules, args.protein, protocol, charge_method=args.charge_method)
-                if network_json:
-                    save_alchemical_network(alchemical_network, network_json)
-                    print(f"Alchemical network saved to {network_json}")
-        else:
-            print(f"Loading alchemical network from {network_json} ...")
-            alchemical_network = load_alchemical_network(network_json)
-
-        if args.plan_only:
-            edges = list(alchemical_network.edges)
-            print(f"Network has {len(edges)} transformation(s). Done (--plan-only).")
+        if args.count_edges:
+            print(len(edges))
             return
 
-        edges = list(alchemical_network.edges)
-        if args.transformation_index >= len(edges):
+        if args.plan_only:
+            print(
+                f"Network has {len(alchemical_network.edges)} transformation(s), "
+                f"{len(edges)} runnable edge(s) (indexes 0..{len(edges) - 1}). Done (--plan-only)."
+            )
+            return
+
+        edge_index = args.transformation_index
+        if not 0 <= edge_index < len(edges):
             raise SystemExit(
                 f"--transformation-index {args.transformation_index} is out of range "
                 f"(network has {len(edges)} edge(s))."
@@ -350,6 +467,7 @@ def main():
         # Use the embedded protocol's settings as the base, then apply any explicit CLI overrides
         settings = _apply_cli_overrides(
             selected.protocol.settings,
+            shared=shared,
             platform=args.platform,
             temperature=args.temperature,
             eq_steps=args.eq_steps,
@@ -423,7 +541,17 @@ def main():
         print(f"\n  ddG estimate:    {ddg:.4f}")
         print(f"  ddG uncertainty: {unc:.4f}")
 
-    run_info = {"ligand_a": ligand_a_name, "ligand_b": ligand_b_name, "phases": phases}
+    run_info = {
+        "ligand_a": ligand_a_name,
+        "ligand_b": ligand_b_name,
+        "phases": phases,
+        "protocol": type(protocol).__name__,
+        # Protocol-independent identity of the edge: pair cycling/switching results on this.
+        "mapping_key": str(mapping.key),
+        "edge_index": edge_index,
+        # Effective settings shared with the cycling protocol; should match across protocols.
+        "shared_settings": shared_settings_summary(protocol.settings),
+    }
     run_info_path = output_dir / "run_info.json"
     with open(run_info_path, "w") as fh:
         json.dump(run_info, fh, indent=2)
