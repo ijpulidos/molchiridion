@@ -94,7 +94,7 @@ Settings are inherited from the network JSON. Any flag given on the command line
 | `--num-switches N` | 100 | Number of forward + reverse switch replicates |
 | `--neq-steps N` | 2500 | Steps per nonequilibrium switch (10 ps at 4 fs timestep) |
 | `--eq-steps N` | 1000 | Equilibration steps per endpoint before each switch |
-| `--temperature T` | 298.15 | Temperature in Kelvin |
+| `--temperature T` | 300 | Temperature in Kelvin |
 | `--platform P` | CPU | OpenMM platform: `CPU`, `CUDA`, `OpenCL`, `HIP` |
 | `--charge-method M` | am1bcc | Partial charge method during planning: `am1bcc` or `nagl` |
 
@@ -336,6 +336,31 @@ ligand_A,-10.2,0.3
 ligand_B,-9.7,0.4
 ligand_C,-11.1,0.2
 ```
+
+---
+
+## Running the same network with both protocols
+
+To compare cycling and switching on identical edges (same charged ligands, same atom mappings), give both scripts the same protocol-independent **GraphML ligand network** with `--ligand-network`, e.g. the `ligand_network.graphml` written by `release_benchmarks/tyk2/plan_rbfe_network.py`. Each script attaches its own protocol (defaults + CLI flags) and the protein from `--protein`.
+
+Edges are ordered by atom-mapping key, so the order is the same in every process and for both protocols: index `i` is the same ligand pair for cycling and switching, and indexes `0..N-1` cover every edge exactly once. `--count-edges` prints `N`:
+
+To make sure both protocols also use the same physics, pass both scripts the same **shared-settings file** with `--shared-settings`. It is a JSON file holding only the settings both protocols share: force field, thermodynamic state, solvation, partial charges, alchemical treatment, engine, lambda schedule, and the integrator fields `timestep`, `splitting`, `barostat`, `barostat_frequency` and `remove_com`. Quantities are strings with units, and field names and units are validated. Protocol-specific settings (step counts, `--num-cycles` / `--num-switches`, save frequencies) are rejected here and stay as each script's CLI flags. Precedence is: protocol defaults or the network JSON's embedded settings, then the shared file, then explicit CLI flags. `release_benchmarks/tyk2/shared_settings.json` matches the benchmark's choices (`openff-2.2.0`, CUDA, 300 K, 1 bar, 4 fs).
+
+> `collision_rate` can't be matched through this file: NEQ cycling doesn't expose it and always uses the openmmtools default of 1/ps, which is also the switching default. Leave it at the default for both.
+
+```bash
+LN=release_benchmarks/tyk2/network_setup/ligand_network.graphml
+PDB=release_benchmarks/tyk2/input_files/protein.pdb
+SS=release_benchmarks/tyk2/shared_settings.json
+N=$(python run_nonequilibrium_cycling.py --ligand-network $LN --protein $PDB --count-edges)
+for i in $(seq 0 $((N-1))); do   # or a SLURM array over 0..N-1
+    python run_nonequilibrium_cycling.py   --ligand-network $LN --protein $PDB --shared-settings $SS --transformation-index $i --output-dir results_cycling/edge_$i/
+    python run_nonequilibrium_switching.py --ligand-network $LN --protein $PDB --shared-settings $SS --transformation-index $i --output-dir results_switching/edge_$i/
+done
+```
+
+Each `run_info.json` records `protocol`, `edge_index`, `mapping_key` and `shared_settings` (the effective value of every shared setting). Pair cycling and switching results on `mapping_key`. For each pair, `shared_settings` should be identical. Networks loaded with `--network-json` are deduplicated the same way: separate `complex_*` / `solvent_*` transformations of one mapping collapse to the protein-containing one, which runs both legs.
 
 ---
 
