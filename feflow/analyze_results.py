@@ -82,33 +82,47 @@ def _build_femap(run_dirs, n_bootstraps):
     # First pass: collect all (ddg, unc) values per (ligand_a, ligand_b) pair
     raw = {}
     units = None
+    failed = []
 
     for run_dir in run_dirs:
         print(f"  loading {run_dir} ...")
-        info, result = _load_single_result(run_dir)
+        try:
+            info, result = _load_single_result(run_dir)
 
-        if isinstance(result, tuple):
-            # Two-phase: ΔΔG_binding = ΔG_complex - ΔG_solvent
-            result_complex, result_solvent = result
-            ddg_complex = result_complex.get_estimate().to("kcal/mol")
-            ddg_solvent = result_solvent.get_estimate().to("kcal/mol")
-            ddg = ddg_complex - ddg_solvent
+            if isinstance(result, tuple):
+                # Two-phase: ΔΔG_binding = ΔG_complex - ΔG_solvent
+                result_complex, result_solvent = result
+                ddg_complex = result_complex.get_estimate().to("kcal/mol")
+                ddg_solvent = result_solvent.get_estimate().to("kcal/mol")
+                ddg = ddg_complex - ddg_solvent
 
-            unc_complex = result_complex.get_uncertainty(n_bootstraps=n_bootstraps).to("kcal/mol")
-            unc_solvent = result_solvent.get_uncertainty(n_bootstraps=n_bootstraps).to("kcal/mol")
-            unc = (
-                np.sqrt(unc_complex.magnitude**2 + unc_solvent.magnitude**2)
-                * unc_complex.units
-            )
-        else:
-            ddg = result.get_estimate().to("kcal/mol")
-            unc = result.get_uncertainty(n_bootstraps=n_bootstraps).to("kcal/mol")
+                unc_complex = result_complex.get_uncertainty(n_bootstraps=n_bootstraps).to("kcal/mol")
+                unc_solvent = result_solvent.get_uncertainty(n_bootstraps=n_bootstraps).to("kcal/mol")
+                unc = (
+                    np.sqrt(unc_complex.magnitude**2 + unc_solvent.magnitude**2)
+                    * unc_complex.units
+                )
+            else:
+                ddg = result.get_estimate().to("kcal/mol")
+                unc = result.get_uncertainty(n_bootstraps=n_bootstraps).to("kcal/mol")
+        except Exception as e:
+            print(f"  SKIPPING {run_dir}: {type(e).__name__}: {e}")
+            failed.append((run_dir, f"{type(e).__name__}: {e}"))
+            continue
 
         if units is None:
             units = ddg.units
 
         key = (info["ligand_a"], info["ligand_b"])
         raw.setdefault(key, []).append((ddg.magnitude, unc.magnitude))
+
+    if failed:
+        print(f"\nWARNING: {len(failed)} of {len(run_dirs)} run(s) skipped (incomplete or failed):")
+        for run_dir, reason in failed:
+            print(f"  {run_dir}: {reason}")
+        print()
+    if not raw:
+        raise SystemExit("No usable results found; nothing to analyze.")
 
     # Second pass: inverse-variance weighted average for duplicate pairs
     femap = FEMap()
