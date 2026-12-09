@@ -9,12 +9,27 @@ Each run directory must contain:
 An optional experimental CSV provides absolute binding free energies for comparison:
   columns: ligand,DG,uncertainty  (values in kcal/mol)
 
+Replicas
+--------
+Run directories for the same edge (same ligand pair, either direction) are treated as
+independent replicas, one sample per directory (e.g. results/edge_3/rep_0, rep_1, ...).
+Per edge:
+  DDG         = mean of the replica DDGs (complex - solvent per replica)
+  uncertainty = SEM across replicas, std(ddof=1)/sqrt(n)
+The per-run BAR bootstrap error is not used for the estimate, since it ignores correlation
+between snapshots, except as a fallback: n=1 uses it directly, and n=2 uses
+max(SEM, rms_bootstrap/sqrt(n)) because a 2-point SEM is very noisy.
+The per-edge mean +/- uncertainty is what goes into cinnabar's MLE and the plots.
+
 Output files
 ------------
 Always written:
-  network.png   — perturbation network topology
-  ddg.csv       — per-edge DDG values (computed and, if provided, experimental)
-  dg.csv        — per-ligand absolute DG values (MLE computed and, if provided, experimental)
+  network.png     — perturbation network topology
+  ddg.csv         — per-edge DDG values (computed and, if provided, experimental)
+  dg.csv          — per-ligand absolute DG values (MLE computed and, if provided, experimental)
+  edge_stats.csv  — per-edge replica statistics: n, mean, uncertainty used, replica sd/SEM,
+                    rms bootstrap error and sd/bootstrap ratio (>1: bootstrap underestimates)
+  replicas.csv    — one row per run dir: replica id, DDG, bootstrap error
 
 With --experimental:
   all_ddg.png   — all-pairwise computed vs experimental DDG scatter
@@ -113,8 +128,20 @@ def _build_femap(run_dirs, n_bootstraps):
         if units is None:
             units = ddg.units
 
-        key = (info["ligand_a"], info["ligand_b"])
-        raw.setdefault(key, []).append((ddg.magnitude, unc.magnitude))
+        # Group replicas by ligand pair regardless of direction; the first-seen
+        # orientation defines the edge and reversed runs get their sign flipped.
+        a, b = info["ligand_a"], info["ligand_b"]
+        pair = frozenset((a, b))
+        edge = raw.setdefault(pair, {"labels": (a, b), "samples": [], "mapping_keys": set()})
+        sign = 1.0 if edge["labels"] == (a, b) else -1.0
+        edge["samples"].append({
+            "run_dir": str(run_dir),
+            "replica": info.get("replica"),
+            "ddg": sign * ddg.magnitude,
+            "boot_unc": unc.magnitude,
+        })
+        if "mapping_key" in info:
+            edge["mapping_keys"].add(info["mapping_key"])
 
     if failed:
         print(f"\nWARNING: {len(failed)} of {len(run_dirs)} run(s) skipped (incomplete or failed):")
@@ -124,32 +151,80 @@ def _build_femap(run_dirs, n_bootstraps):
     if not raw:
         raise SystemExit("No usable results found; nothing to analyze.")
 
-    # Second pass: inverse-variance weighted average for duplicate pairs
+    # Second pass: per-edge statistics across independent replicas.
+    #   estimate    = mean of replica DDGs
+    #   uncertainty = SEM across replicas = std(ddof=1) / sqrt(n)
+    # The per-run BAR bootstrap error ignores correlation between snapshots, so it
+    # is only used where the replica spread is unusable or unreliable:
+    #   n == 1 -> bootstrap error of the single run
+    #   n == 2 -> max(SEM, rms bootstrap error / sqrt(n))  (SEM from 2 points is very noisy)
     femap = FEMap()
-    for (label_a, label_b), entries in raw.items():
-        ddg_vals = np.array([e[0] for e in entries])
-        unc_vals = np.array([e[1] for e in entries])
+    edge_rows, replica_rows = [], []
+    for edge in raw.values():
+        label_a, label_b = edge["labels"]
+        samples = edge["samples"]
+        ddg_vals = np.array([s["ddg"] for s in samples])
+        boot_vals = np.array([s["boot_unc"] for s in samples])
+        n = len(samples)
 
-        if len(entries) == 1:
-            ddg_avg, unc_avg = ddg_vals[0], unc_vals[0]
+        mean = ddg_vals.mean()
+        boot_rms = np.sqrt(np.mean(boot_vals**2))
+        sd = ddg_vals.std(ddof=1) if n > 1 else np.nan
+        sem = sd / np.sqrt(n) if n > 1 else np.nan
+
+        if n == 1:
+            unc, unc_source = boot_rms, "bootstrap (n=1)"
+        elif n == 2:
+            boot_of_mean = boot_rms / np.sqrt(n)
+            unc, unc_source = (sem, "SEM") if sem >= boot_of_mean else (boot_of_mean, "bootstrap floor (n=2)")
         else:
-            weights = 1.0 / unc_vals**2
-            ddg_avg = np.sum(weights * ddg_vals) / np.sum(weights)
-            unc_avg = 1.0 / np.sqrt(np.sum(weights))
-            print(
-                f"  {label_a} -> {label_b}: averaged {len(entries)} replicas "
-                f"=> DDG = {ddg_avg:.3f} +/- {unc_avg:.3f} kcal/mol"
-            )
+            unc, unc_source = sem, "SEM"
+
+        replica_ids = [s["replica"] for s in samples if s["replica"] is not None]
+        if len(replica_ids) != len(set(replica_ids)):
+            print(f"  WARNING: {label_a} -> {label_b}: repeated replica ids {sorted(replica_ids)} "
+                  "(still counted as separate samples, one per run dir)")
+        if len(edge["mapping_keys"]) > 1:
+            print(f"  WARNING: {label_a} -> {label_b}: replicas come from {len(edge['mapping_keys'])} "
+                  "different atom mappings; they are pooled anyway")
+
+        print(
+            f"  {label_a} -> {label_b}: n={n}  DDG = {mean:.3f} +/- {unc:.3f} kcal/mol [{unc_source}]"
+            + (f"  (replica sd {sd:.3f}, rms bootstrap {boot_rms:.3f}, ratio {sd / boot_rms:.2f})" if n > 1 else "")
+        )
+
+        edge_rows.append({
+            "ligand_a": label_a,
+            "ligand_b": label_b,
+            "n_replicas": n,
+            "ddg_mean": mean,
+            "uncertainty": unc,
+            "uncertainty_source": unc_source,
+            "replica_sd": sd,
+            "replica_sem": sem,
+            "bootstrap_rms": boot_rms,
+            # >1 means the per-run bootstrap errors underestimate the real run-to-run spread
+            "sd_over_bootstrap": sd / boot_rms if n > 1 and boot_rms > 0 else np.nan,
+        })
+        for s in samples:
+            replica_rows.append({"ligand_a": label_a, "ligand_b": label_b, **s})
 
         femap.add_measurement(Measurement(
             labelA=label_a,
             labelB=label_b,
-            DG=ddg_avg * units,
-            uncertainty=unc_avg * units,
+            DG=mean * units,
+            uncertainty=unc * units,
             computational=True,
         ))
 
-    return femap
+    n_counts = sorted({r["n_replicas"] for r in edge_rows})
+    print(f"\n  {len(edge_rows)} edge(s); replicas per edge: {n_counts}")
+    ratios = [r["sd_over_bootstrap"] for r in edge_rows if not np.isnan(r["sd_over_bootstrap"])]
+    if ratios:
+        print(f"  median replica-sd / bootstrap ratio: {np.median(ratios):.2f} "
+              "(>1: per-run bootstrap errors are too small)")
+
+    return femap, edge_rows, replica_rows
 
 
 def _load_experimental(exp_csv):
@@ -217,7 +292,13 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Loading {len(args.run_dirs)} result(s) ...")
-    femap = _build_femap(args.run_dirs, n_bootstraps=args.n_bootstraps)
+    femap, edge_rows, replica_rows = _build_femap(args.run_dirs, n_bootstraps=args.n_bootstraps)
+
+    import pandas as pd
+    for name, rows in (("edge_stats.csv", edge_rows), ("replicas.csv", replica_rows)):
+        path = output_dir / name
+        pd.DataFrame(rows).to_csv(path, index=False)
+        print(f"Saved: {path}")
 
     has_experimental = bool(args.experimental)
     if has_experimental:

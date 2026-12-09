@@ -376,6 +376,39 @@ def _load_or_plan_network(args, protocol):
     return load_alchemical_network(network_json)
 
 
+RESULT_FILES = ("run_info.json", "protocol_result.json",
+                "complex/protocol_result.json", "solvent/protocol_result.json")
+
+
+def _check_output_dir_free(output_dir, overwrite):
+    """Refuse to reuse an output dir that already holds results (e.g. another replica)."""
+    existing = [f for f in RESULT_FILES if (output_dir / f).exists()]
+    if existing and not overwrite:
+        raise SystemExit(
+            f"{output_dir} already contains results ({', '.join(existing)}).\n"
+            "Each replica needs its own --output-dir (e.g. .../edge_<i>/rep_<n>); "
+            "pass --overwrite to replace them."
+        )
+
+
+def _provenance():
+    """Where/when this run happened, for telling replicas apart."""
+    import datetime
+    import os
+    import socket
+
+    slurm = {k: os.environ[v] for k, v in (
+        ("job_id", "SLURM_JOB_ID"),
+        ("array_job_id", "SLURM_ARRAY_JOB_ID"),
+        ("array_task_id", "SLURM_ARRAY_TASK_ID"),
+    ) if v in os.environ}
+    return {
+        "hostname": socket.gethostname(),
+        "finished_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "slurm": slurm or None,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--molecules", type=str, default=None, help="SDF file with multiple ligands; triggers network planning mode")
@@ -397,6 +430,8 @@ def main():
     parser.add_argument("--temperature", type=float, default=None, help="Temperature in kelvin (default: inherited from network JSON if loading, otherwise the protocol default)")
     parser.add_argument("--platform", type=str, default=None, choices=["CPU", "CUDA", "OpenCL", "HIP"], help="OpenMM compute platform (default: inherited from network JSON if loading, otherwise the protocol default)")
     parser.add_argument("--output-dir", type=str, default="neq_switching_run", help="Directory for shared/scratch protocol outputs")
+    parser.add_argument("--replica", type=int, default=0, help="Replica id recorded in run_info.json; give each independent repeat of an edge its own id and --output-dir (default: 0)")
+    parser.add_argument("--overwrite", action="store_true", help="Allow replacing existing results in --output-dir (refused by default to protect other replicas)")
 
     args = parser.parse_args()
 
@@ -491,6 +526,7 @@ def main():
     import numpy as np
 
     output_dir = Path(args.output_dir)
+    _check_output_dir_free(output_dir, args.overwrite)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     ligand_a_name = _get_ligand_name(state_a)
@@ -549,6 +585,9 @@ def main():
         # Protocol-independent identity of the edge: pair cycling/switching results on this.
         "mapping_key": str(mapping.key),
         "edge_index": edge_index,
+        # Independent repeat of this edge; analysis treats each run dir as one sample.
+        "replica": args.replica,
+        **_provenance(),
         # Effective settings shared with the cycling protocol; should match across protocols.
         "shared_settings": shared_settings_summary(protocol.settings),
     }

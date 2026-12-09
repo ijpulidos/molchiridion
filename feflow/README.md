@@ -305,8 +305,23 @@ python analyze_results.py results/edge_0/ results/edge_1/ results/edge_2/ \
 
 Each directory must contain `run_info.json`. The script automatically detects the run type from the directory layout:
 
-- **Two-phase run** (`complex/protocol_result.json` + `solvent/protocol_result.json` present): computes ΔΔG_binding = ΔG_complex − ΔG_solvent, with uncertainty propagated in quadrature.
+- **Two-phase run** (`complex/protocol_result.json` + `solvent/protocol_result.json` present): computes ΔΔG_binding = ΔG_complex − ΔG_solvent, with the per-run bootstrap uncertainty propagated in quadrature.
 - **Single-phase run** (`protocol_result.json` at the directory root): uses the result directly.
+
+Directories that are missing files or whose results fail to load are skipped, and listed in a warning at the end of loading. The rest of the network is still analyzed.
+
+### Replicas
+
+Several run directories for the same edge (the same ligand pair, in either direction) are treated as independent replicas, one sample per directory. See [Running independent replicas](#running-independent-replicas). For each edge:
+
+| | |
+|---|---|
+| Estimate | mean of the replica ΔΔGs |
+| Uncertainty, n ≥ 3 | SEM across replicas, `std(ddof=1) / sqrt(n)` |
+| Uncertainty, n = 2 | `max(SEM, rms_bootstrap / sqrt(2))`, since a 2-point SEM is very noisy |
+| Uncertainty, n = 1 | the run's own BAR bootstrap error |
+
+The per-run bootstrap error isn't used otherwise. It ignores correlation between the equilibrium snapshots the switches start from, so it tends to be too small. The per-edge mean ± uncertainty is what goes into cinnabar's MLE and the plots. `edge_stats.csv` reports `sd_over_bootstrap`, the replica standard deviation divided by the rms bootstrap error. Values well above 1 mean the per-run errors underestimate the real run-to-run spread.
 
 ### Options
 
@@ -325,6 +340,15 @@ Each directory must contain `run_info.json`. The script automatically detects th
 | `all_ddg.png` | Computed pairwise DDGs across the full network | No |
 | `ddg.png` | Computed vs experimental relative FEs (DDG scatter) | Yes |
 | `dg.png` | Computed (MLE) vs experimental absolute FEs | Yes |
+
+### Output data files
+
+| File | Contents |
+|---|---|
+| `ddg.csv` | Per-edge relative FEs from the FEMap (computed and experimental) |
+| `dg.csv` | Per-ligand absolute FEs (MLE computed and experimental) |
+| `edge_stats.csv` | Per edge: `n_replicas`, `ddg_mean`, `uncertainty` and `uncertainty_source`, `replica_sd`, `replica_sem`, `bootstrap_rms`, `sd_over_bootstrap` |
+| `replicas.csv` | One row per run directory: `run_dir`, `replica`, `ddg`, `boot_unc` |
 
 ### Experimental data format
 
@@ -361,6 +385,41 @@ done
 ```
 
 Each `run_info.json` records `protocol`, `edge_index`, `mapping_key` and `shared_settings` (the effective value of every shared setting). Pair cycling and switching results on `mapping_key`. For each pair, `shared_settings` should be identical. Networks loaded with `--network-json` are deduplicated the same way: separate `complex_*` / `solvent_*` transformations of one mapping collapse to the protein-containing one, which runs both legs.
+
+---
+
+## Running independent replicas
+
+Running the same edge again gives an independent replica: velocities and the Langevin random seed are drawn fresh every run. To get several replicas, run the same job several times. Give each run a `--replica` id and its own `--output-dir`:
+
+```bash
+# job.sh: one SLURM array task per edge, the replica id comes from the environment
+REP=${REP:-0}
+i=$SLURM_ARRAY_TASK_ID
+python run_nonequilibrium_switching.py --ligand-network $LN --protein $PDB --shared-settings $SS \
+    --transformation-index $i --replica $REP \
+    --output-dir results_switching/edge_$i/rep_$REP/
+```
+
+```bash
+N=$(python run_nonequilibrium_switching.py --ligand-network $LN --protein $PDB --count-edges)
+for REP in 0 1 2; do
+    sbatch --array=0-$((N-1)) --export=ALL,REP=$REP job.sh
+done
+```
+
+The submissions can run at the same time. To analyze, pass every replica directory:
+
+```bash
+python analyze_results.py results_switching/edge_*/rep_*/ \
+    --experimental tyk2_experimental.csv --target-name TYK2 --output-dir plots_switching/
+```
+
+How the replicas are combined is described in [Replicas](#replicas). Use at least 3 replicas per edge so the SEM means something. The same flags work for `run_nonequilibrium_cycling.py`.
+
+- **Output-directory guard.** Both run scripts refuse to start if `--output-dir` already has results, meaning `run_info.json` or a `protocol_result.json` at the top level or in `complex/` or `solvent/`. Two runs can't silently overwrite each other this way. Pass `--overwrite` to replace results on purpose. A failed run that left only `shared/` and `scratch/` isn't blocked, so you can rerun it in the same directory.
+- **Provenance.** Besides `replica`, `run_info.json` records `hostname`, `finished_at` and, under SLURM, `slurm.job_id`, `slurm.array_job_id` and `slurm.array_task_id`. That's enough to trace any result back to its job, for example with `sacct -j <job_id>`.
+- **Repeated replica ids.** Each run directory counts as one sample, so two directories with the same `replica` id are still counted separately. The analysis prints a warning when that happens.
 
 ---
 
