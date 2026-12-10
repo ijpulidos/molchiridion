@@ -346,7 +346,7 @@ The per-run bootstrap error isn't used otherwise. It ignores correlation between
 | File | Contents |
 |---|---|
 | `ddg.csv` | Per-edge relative FEs from the FEMap (computed and experimental) |
-| `dg.csv` | Per-ligand absolute FEs (MLE computed and experimental) |
+| `dg.csv` | Per-ligand absolute FEs (MLE computed and experimental). With `--experimental`, `DG shifted (kcal/mol)` holds the MLE values shifted so their mean over the ligands with experimental data equals the experimental mean, the same values plotted in `dg.png` |
 | `edge_stats.csv` | Per edge: `n_replicas`, `ddg_mean`, `uncertainty` and `uncertainty_source`, `replica_sd`, `replica_sem`, `bootstrap_rms`, `sd_over_bootstrap` |
 | `replicas.csv` | One row per run directory: `run_dir`, `replica`, `ddg`, `boot_unc` |
 

@@ -26,7 +26,9 @@ Output files
 Always written:
   network.png     — perturbation network topology
   ddg.csv         — per-edge DDG values (computed and, if provided, experimental)
-  dg.csv          — per-ligand absolute DG values (MLE computed and, if provided, experimental)
+  dg.csv          — per-ligand absolute DG values (MLE computed and, if provided, experimental);
+                    with --experimental, "DG shifted (kcal/mol)" puts MLE values on the
+                    experimental scale (as plotted in dg.png)
   edge_stats.csv  — per-edge replica statistics: n, mean, uncertainty used, replica sd/SEM,
                     rms bootstrap error and sd/bootstrap ratio (>1: bootstrap underestimates)
   replicas.csv    — one row per run dir: replica id, DDG, bootstrap error
@@ -248,19 +250,41 @@ def _load_experimental(exp_csv):
     return measurements
 
 
-def _write_csvs(femap, output_dir):
+def _experimental_centring(femap):
+    """Means used to put MLE DGs on the experimental scale, as cinnabar's plot_DGs does.
+
+    Both means are over the ligands with an MLE value and an experimental value.
+    Returns (exp_mean, comp_mean, n_common), or None without experimental data.
+    """
+    df = femap.get_absolute_dataframe()
+    comp = df[df["computational"] & (df["source"] == "MLE")].set_index("label")["DG (kcal/mol)"]
+    exp = df[~df["computational"]].set_index("label")["DG (kcal/mol)"]
+    common = comp.index.intersection(exp.index)
+    if common.empty:
+        return None
+    return exp[common].mean(), comp[common].mean(), len(common)
+
+
+def _write_csvs(femap, output_dir, centring=None):
     """Write DDG and DG data from the FEMap to CSV files.
 
     ddg.csv contains per-edge relative FEs (all sources: computed and experimental).
-    dg.csv contains per-ligand absolute FEs (MLE computed and experimental).
-    Both are suitable for direct protocol comparison across runs.
+    dg.csv contains per-ligand absolute FEs (MLE computed and experimental). With
+    experimental data it also has "DG shifted (kcal/mol)": the MLE values shifted so
+    their mean over the ligands with experimental data equals the experimental mean,
+    i.e. the values plotted in dg.png (empty for experimental rows).
     """
     ddg_path = output_dir / "ddg.csv"
     femap.get_relative_dataframe().to_csv(ddg_path, index=False)
     print(f"Saved: {ddg_path}")
 
     dg_path = output_dir / "dg.csv"
-    femap.get_absolute_dataframe().to_csv(dg_path, index=False)
+    dg_df = femap.get_absolute_dataframe()
+    if centring is not None:
+        exp_mean, comp_mean, _ = centring
+        mle = dg_df["computational"] & (dg_df["source"] == "MLE")
+        dg_df.loc[mle, "DG shifted (kcal/mol)"] = dg_df.loc[mle, "DG (kcal/mol)"] - comp_mean + exp_mean
+    dg_df.to_csv(dg_path, index=False)
     print(f"Saved: {dg_path}")
 
 
@@ -308,7 +332,10 @@ def main():
 
     femap.generate_absolute_values()
 
-    _write_csvs(femap, output_dir)
+    centring = _experimental_centring(femap) if has_experimental else None
+    if centring is not None:
+        print(f"Experimental mean over {centring[2]} ligands with both values: {centring[0]:.3f} kcal/mol")
+    _write_csvs(femap, output_dir, centring)
 
     # Always: draw the perturbation network topology
     network_path = str(output_dir / "network.png")
@@ -340,7 +367,8 @@ def main():
         )
         print(f"Saved: {ddg_path}")
 
-        # Absolute FEs: MLE-computed vs experimental
+        # Absolute FEs: MLE-computed vs experimental, centred on the experimental mean
+        exp_mean = centring[0] if centring is not None else 0.0
         dg_path = str(output_dir / "dg.png")
         plot_DGs(
             femap,
@@ -348,6 +376,7 @@ def main():
             method_name=args.method_name,
             target_name=args.target_name,
             filename=dg_path,
+            shift=exp_mean,
         )
         print(f"Saved: {dg_path}")
     else:
