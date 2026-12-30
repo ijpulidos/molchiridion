@@ -1,37 +1,54 @@
+Bootstrap: docker
+From: ghcr.io/astral-sh/uv:0.13.6
+Stage: uv
+
 BootStrap: docker
-From: nvidia/cuda:12.6.0-base-ubuntu22.04
+From: nvidia/cuda:12.9.2-base-ubuntu24.04
+Stage: final
+
+# Install/copy uv from docker image. The version is pinned for reproducibility
+%files from uv
+    /uv /bin/uv
+    /uvx /bin/uvx
+# Copy patch files from host for hmmer
+%files
+    ./*.patch /hmmer_build/
+
+%arguments
+    UV_EXTRAS=""
 
 %post
+    # Avoid apt to use sandboxed user
+    printf 'APT::Sandbox::User "root";\n' > /etc/apt/apt.conf.d/99no-sandbox
     # Update package list and install necessary dependencies
-    apt update --quiet
-    apt install --yes --quiet software-properties-common
-    apt install --yes --quiet git wget gcc g++ make zlib1g-dev zstd
-
-    # Add Python repository and install specific Python version
-    add-apt-repository ppa:deadsnakes/ppa
-    DEBIAN_FRONTEND=noninteractive apt install --yes --quiet python3.11 python3-pip python3.11-venv python3.11-dev
-
-    # Create a Python virtual environment
-    python3.11 -m venv /alphafold3_venv
-    export PATH="/hmmer/bin:/alphafold3_venv/bin:$PATH"
-
-    # Upgrade pip to the latest version
-    pip3 install --upgrade pip
-
-    # Install HMMER from source
-    mkdir /hmmer_build /hmmer
-    wget http://eddylab.org/software/hmmer/hmmer-3.4.tar.gz --directory-prefix /hmmer_build
-    cd /hmmer_build && tar zxf hmmer-3.4.tar.gz && rm hmmer-3.4.tar.gz
-    cd /hmmer_build/hmmer-3.4 && ./configure --prefix /hmmer
-    cd /hmmer_build/hmmer-3.4 && make -j8
-    cd /hmmer_build/hmmer-3.4 && make install
-    cd /hmmer_build/hmmer-3.4/easel && make install
-    rm -R /hmmer_build
+    DEBIAN_FRONTEND=noninteractive apt update --quiet \
+    && apt install --yes --quiet python3.12 python3.12-dev \
+    && apt install --yes --quiet git wget gcc g++ make zlib1g-dev zstd
 
     # Set environment variables for AlphaFold 3
+    export PATH="/hmmer/bin:/alphafold3_venv/bin:$PATH"
+    export UV_COMPILE_BYTECODE=1
+    export UV_PROJECT_ENVIRONMENT=/alphafold3_venv
     export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
     export XLA_PYTHON_CLIENT_PREALLOCATE=true
     export XLA_CLIENT_MEM_FRACTION=0.95
+
+    # Create a Python virtual environment
+    uv venv $UV_PROJECT_ENVIRONMENT
+
+    # Install HMMER from source
+    mkdir -p /hmmer_build /hmmer
+    wget http://eddylab.org/software/hmmer/hmmer-3.4.tar.gz --directory-prefix /hmmer_build
+    cd /hmmer_build && tar zxf hmmer-3.4.tar.gz && rm hmmer-3.4.tar.gz
+    # patch hmmer & build
+    (cd /hmmer_build && patch -p0 < jackhmmer_seq_limit.patch) && \
+    (cd /hmmer_build && patch -p0 < easel_fast_fasta_parsing.patch) && \
+    (cd /hmmer_build && patch -p0 < jackhmmer_parallel_fasta.patch)
+    (cd /hmmer_build/hmmer-3.4 && ./configure --prefix /hmmer) && \
+    (cd /hmmer_build/hmmer-3.4 && make -j) && \
+    (cd /hmmer_build/hmmer-3.4 && make install) && \
+    (cd /hmmer_build/hmmer-3.4/easel && make install) && \
+    rm -R /hmmer_build
 
     # make sure the directory exists
     mkdir -p /app/alphafold
@@ -40,9 +57,9 @@ From: nvidia/cuda:12.6.0-base-ubuntu22.04
     # Copy AlphaFold source code into the container
     git clone https://github.com/google-deepmind/alphafold3.git .
     # cp -r $SINGULARITY_BUILD_DIR/* /app/alphafold
-    pip3 install -r dev-requirements.txt
-    pip3 install --no-deps .
-    build_data
+    UV_LINK_MODE=copy uv sync --frozen --all-groups --no-editable ${UV_EXTRAS:+${UV_EXTRAS}}
+    # Build chemical components database (this binary was installed by uv sync).
+    uv run build_data
 
 %environment
     # Set environment variables for the container
@@ -50,10 +67,12 @@ From: nvidia/cuda:12.6.0-base-ubuntu22.04
     export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
     export XLA_PYTHON_CLIENT_PREALLOCATE=true
     export XLA_CLIENT_MEM_FRACTION=0.95
+    export UV_COMPILE_BYTECODE=1
+    export UV_PROJECT_ENVIRONMENT=/alphafold3_venv
 
 %runscript
     # Define the run command to execute when the container is run
-    # exec python3 /app/alphafold/run_alphafold.py
+    # exec uv run python3 /app/alphafold/run_alphafold.py
 
 %files
     # Copy the local source code into the container
